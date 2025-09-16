@@ -30,7 +30,7 @@ uint16_t pwm_pin_init(uint pin, uint slice) {
 
     pwm_config_set_clkdiv(&config, clock_div);
     pwm_config_set_wrap(&config, (uint16_t) wrap);
-    pwm_init(slice, &config, false);
+    pwm_init(slice, &config, true);
 
     return (uint16_t) wrap;
 }
@@ -118,6 +118,7 @@ void encoder_motor_pwm_duty_set(encoder_motor* motor, float duty) {
         pwm_duty_set(motor->pwml_pin, motor->pwml_slice, motor->pwml_wrap, 0.0f);
         pwm_duty_set(motor->pwmr_pin, motor->pwmr_slice, motor->pwmr_wrap, duty_mag);
     }
+    motor->prev_pwm_duty = duty_mag * duty_dir;
 
 }
 
