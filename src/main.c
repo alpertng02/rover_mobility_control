@@ -66,11 +66,13 @@
 #define MOTOR_MAX_DUTY 			    (80.0f)
 #define MOTOR_PID_TOLERANCE			(0.0f)
 
+#define USB_FEEDBACK_RATE_HZ	    (10)
 
 static char usb_tx_buffer[1024] = { 0 };
 static char usb_rx_buffer[1024] = { '\0' };
 static int rx_index = 0;
 static float motor_target_velocities[MOTOR_COUNT] = { 0.0f };
+static bool closed_loop_enable[MOTOR_COUNT] = { false, false, false, false };
 
 static encoder_motor mobility_motors[MOTOR_COUNT] =
 {
@@ -109,18 +111,45 @@ static encoder_motor mobility_motors[MOTOR_COUNT] =
 void usb_poll_received_data(uint32_t timeout);
 bool usb_cdc_rx_handler(char* buf, int len);
 
+static volatile uint64_t loop_count = 0;
+static volatile bool print_ready = false;
 void encoder_motor_control_loop(int32_t motor_count) {
+	bool print_loop = false;
+	absolute_time_t start;
 	int total_bytes = 0;
-	for (int i = 0; i < motor_count; i++) {
-		encoder_motor_velocity_pid_control(&(mobility_motors[i]), motor_target_velocities[i], MOTOR_PID_TOLERANCE);
-		int num_bytes =
-			sprintf(usb_tx_buffer + total_bytes * sizeof(char),
-				"i:%d,Pos:%d,RefVel:%d,Vel:%d\r\n",
-				i, (int)mobility_motors[i].position, (int)motor_target_velocities[i], (int)mobility_motors[i].velocity);
-		total_bytes += num_bytes;
+	if (loop_count % (uint64_t) (MOTOR_CONTROL_FREQ_HZ / USB_FEEDBACK_RATE_HZ) == 0)
+	{
+		print_loop = true;
+		start = get_absolute_time();
 	}
-	usb_tx_buffer[total_bytes] = '\0';
-	printf(usb_tx_buffer);
+	for (int i = 0; i < motor_count; i++) {
+		if (closed_loop_enable[i]) {
+			encoder_motor_velocity_pid_control(&(mobility_motors[i]), motor_target_velocities[i], MOTOR_PID_TOLERANCE);
+		} else {
+			encoder_motor_update(&(mobility_motors[i]), mobility_motors[i].fs);
+		}
+		if (print_loop) {
+			int num_bytes = snprintf(usb_tx_buffer + total_bytes * sizeof(char), sizeof(usb_tx_buffer) - total_bytes * sizeof(char),
+				"i:%d,Pos:%d,RefVel:%d,Vel:%d,Duty:%d\r\n",
+				i,
+				(int) mobility_motors[i].position,
+				(int) motor_target_velocities[i],
+				(int) mobility_motors[i].velocity,
+				(int) mobility_motors[i].prev_pwm_duty);
+			total_bytes += num_bytes;
+		}
+	}
+
+	if (print_loop) {
+		absolute_time_t end = get_absolute_time();
+		int num_bytes = snprintf(usb_tx_buffer + total_bytes * sizeof(char), sizeof(usb_tx_buffer) - total_bytes * sizeof(char),
+			"Total Duration:%d us\r\n",
+			(int) absolute_time_diff_us(start, end));
+		total_bytes += num_bytes;
+		print_ready = true;
+	}
+
+	loop_count++;
 }
 
 bool encoder_motor_control_timer_interrupt(repeating_timer_t* rt) {
@@ -129,7 +158,6 @@ bool encoder_motor_control_timer_interrupt(repeating_timer_t* rt) {
 
 	return true;
 }
-
 
 int main(void) {
 
@@ -152,19 +180,28 @@ int main(void) {
 
 	repeating_timer_t stepper_control_timer;
 	add_repeating_timer_us(
-		-(1000000 / MOTOR_CONTROL_FREQ_HZ),
+		-1000000 / MOTOR_CONTROL_FREQ_HZ,
 		encoder_motor_control_timer_interrupt,
 		NULL,
 		&stepper_control_timer
 	);
 
+	for (int i = 0; i < MOTOR_COUNT; i++) {
+		encoder_motor_pwm_duty_set(&(mobility_motors[i]), 50.0f);
+	}
+
 	while (true) {
-		usb_poll_received_data(1);
+		if (print_ready) {
+			// One atomic print at the end
+			printf("%s", usb_tx_buffer);
+			print_ready = false;
+		}
+
+		usb_poll_received_data(0);
 	}
 }
 
-void usb_poll_received_data(uint32_t timeout)
-{
+void usb_poll_received_data(uint32_t timeout) {
 	int c = getchar_timeout_us(timeout);
 	if (c != PICO_ERROR_TIMEOUT) {
 		if (c == '\n' || c == '\r') {
