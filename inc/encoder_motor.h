@@ -64,7 +64,7 @@ void encoder_motor_pid_ff_init(encoder_motor* motor,
 		float fc, float fs
 );
 
-void encoder_motor_update(encoder_motor *motor, float control_hz);
+void encoder_motor_update(encoder_motor *motor);
 
 void encoder_motor_pwm_duty_set(encoder_motor* motor, float duty);
 

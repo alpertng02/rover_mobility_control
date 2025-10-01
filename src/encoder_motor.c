@@ -90,7 +90,7 @@ void encoder_motor_pid_ff_init(encoder_motor* motor,
 }
 
 
-void encoder_motor_update(encoder_motor* motor, float control_hz) {
+void encoder_motor_update(encoder_motor* motor) {
 
     substep_state_update(&(motor->encoder));
 
@@ -124,7 +124,7 @@ void encoder_motor_pwm_duty_set(encoder_motor* motor, float duty) {
 
 
 void encoder_motor_velocity_pid_control(encoder_motor* motor, float ref, float epsilon) {
-    encoder_motor_update(motor, motor->fs);
+    encoder_motor_update(motor);
     float error = ref - motor->velocity;
     if (fabsf(error) < epsilon)
     {
@@ -136,7 +136,7 @@ void encoder_motor_velocity_pid_control(encoder_motor* motor, float ref, float e
 }
 
 void encoder_motor_velocity_pid_ff__control(encoder_motor* motor, float ref, float epsilon) {
-    encoder_motor_update(motor, motor->fs);
+    encoder_motor_update(motor);
     float error = ref - motor->velocity;
     if (fabsf(error) < epsilon)
     {
