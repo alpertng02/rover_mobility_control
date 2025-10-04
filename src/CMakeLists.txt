@@ -1,12 +1,11 @@
 # Create the executable from your source files
 add_executable(${PROJECT_NAME}
     main.c
-    trapezoidal_profile.c
-    sinusoidal_profile.c
     lowpass_filters.c
     controller_params.c
     encoder_substep.c
     encoder_motor.c
+    usb_cdc.c
 )
 
 pico_generate_pio_header(${PROJECT_NAME} 

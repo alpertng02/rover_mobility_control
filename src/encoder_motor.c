@@ -74,14 +74,14 @@ void encoder_motor_pid_init(encoder_motor* motor,
 
 
 void encoder_motor_pid_ff_init(encoder_motor* motor,
-    PIO pio, 
+    PIO pio,
     float kp, float ki, float kd,
     float kv, float ka, float v_off,
     float p_bound, float i_bound, float d_bound,
     float fc, float fs
 ) {
     encoder_motor_pid_init(motor,
-        pio, 
+        pio,
         kp, ki, kd,
         p_bound, i_bound, d_bound,
         fc, fs);
@@ -94,10 +94,13 @@ void encoder_motor_update(encoder_motor* motor) {
 
     substep_state_update(&(motor->encoder));
 
-    motor->position = motor->encoder.position / 64;
-
+    motor->position = motor->encoder.position / 64.0f;
+    
     float velocity_steps = motor->encoder.speed / 64.0f;
+    //float velocity_steps =(float) motor->encoder.speed;
     motor->velocity = butter2_filter_update(&(motor->filter), velocity_steps);
+    //motor->velocity = velocity_steps;
+
 }
 
 

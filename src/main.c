@@ -31,6 +31,8 @@
 #include "encoder_motor.h"
 #include "encoder_substep.pio.h"
 
+#include "mobility_packets.h"
+#include "usb_cdc.h"
 
 #define MOTOR0_PWM_L_PIN 	(2)
 #define MOTOR1_PWM_L_PIN 	(6)
@@ -53,34 +55,82 @@
 #define ENCODER2_SM			(2)
 #define ENCODER3_SM			(3)
 
-#define MOTOR_COUNT				 	(4)
+#define MOTOR_COUNT				 	    (4)
 
-#define MOTOR_FILTER_CUTOFF_HZ 		(100)
-#define MOTOR_KP 					(1.0f)
-#define MOTOR_KI 					(0.01f)
-#define MOTOR_KD 					(0.0001f)
-#define MOTOR_P_BOUND 				(100.0f)
-#define MOTOR_I_BOUND 				(50.0f)
-#define MOTOR_D_BOUND 				(100.0f)
-#define MOTOR_MAX_DUTY 			    (80.0f)
-#define MOTOR_PID_TOLERANCE			(0.0f)
+#define DEFAULT_MOTOR_MAX_DUTY 			(80.0f)
+#define DEFAULT_MOTOR_MAX_VELOCITY 		(20000.0f)
 
+#define DEFAULT_CONTROL_FREQUENCY_HZ 	(1000.0f)
+#define DEFAULT_FEEDBACK_FREQUENCY_HZ   (200.0f)
+#define DEFAULT_LOWPASS_CUTOFF_HZ    	(100.0f)
 
-static char usb_tx_buffer[1024] = { 0 };
-static char usb_rx_buffer[1024] = { 0 };
+#define DEFAULT_P_BOUND 				(100.0f)
+#define DEFAULT_I_BOUND 				(50.0f)
+#define DEFAULT_D_BOUND 				(50.0f)
 
-static volatile bool start_motor_control = false;
-static volatile float motor_control_frequency_hz = 1000;
-static volatile float motor_control_feedback_hz = 50;
+#define DEFAULT_KP 						(DEFAULT_P_BOUND / DEFAULT_MOTOR_MAX_VELOCITY)
+#define DEFAULT_KI 						(DEFAULT_KP / 100.0f)
+#define DEFAULT_KD 						(DEFAULT_KP / 10000.0f)
 
+#define DEFAULT_OPEN_LOOP_ENABLED 		(false)
+
+#define MOTOR_PID_TOLERANCE			    (0.0f)
+
+static volatile bool device_is_running = false;
+static volatile bool device_init_mode_enabled = false;
+static volatile bool open_loop_enabled = DEFAULT_OPEN_LOOP_ENABLED;
+
+static volatile float motor_control_frequency_hz = DEFAULT_CONTROL_FREQUENCY_HZ;
+static volatile float motor_control_feedback_hz = DEFAULT_FEEDBACK_FREQUENCY_HZ;
+static volatile float motor_filter_cutoff_hz = DEFAULT_LOWPASS_CUTOFF_HZ;
+
+static volatile float motor_kp = DEFAULT_KP;
+static volatile float motor_ki = DEFAULT_KI;
+static volatile float motor_kd = DEFAULT_KD;
+static volatile float motor_p_bound = DEFAULT_P_BOUND;
+static volatile float motor_i_bound = DEFAULT_I_BOUND;
+static volatile float motor_d_bound = DEFAULT_D_BOUND;
+
+static MobilityFeedbackPacket feedback = {};
+static MobilityFeedbackPacket feedback_to_send = {};
+
+static repeating_timer_t motor_control_timer;
+
+static float motor_target_velocities[MOTOR_COUNT] = { 0.0f };
 
 static volatile uint64_t loop_count = 0;
 static volatile bool print_ready = false;
 
-static int rx_index = 0;
+static volatile bool send_state_packet_mode = true;
 
-static float motor_target_velocities[MOTOR_COUNT] = { 0.0f };
-static bool closed_loop_enable[MOTOR_COUNT] = { false, false, false, false };
+static MobilityStatePacket state_pkt = {
+	.device_id = MOBILITY_DEVICE_ID
+};
+
+static MobilityInitPacket init_configuration = {
+
+	.overwrite_pinout = false,
+
+	.lpwm_pins = { MOTOR0_PWM_L_PIN, MOTOR1_PWM_L_PIN, MOTOR2_PWM_L_PIN, MOTOR3_PWM_L_PIN },
+	.rpwm_pins = { MOTOR0_PWM_R_PIN, MOTOR1_PWM_R_PIN, MOTOR2_PWM_R_PIN, MOTOR3_PWM_R_PIN },
+
+	.encoder_a_pins = { ENCODER0_PIN_A, ENCODER1_PIN_A, ENCODER2_PIN_A, ENCODER3_PIN_A },
+
+	.motor_swap_dirs = { false, false, false, false },
+
+	.max_dutycycle = DEFAULT_MOTOR_MAX_DUTY,
+	.max_velocity = DEFAULT_MOTOR_MAX_VELOCITY,
+	.lowpass_fc = DEFAULT_LOWPASS_CUTOFF_HZ,
+	.kp = DEFAULT_KP,
+	.ki = DEFAULT_KI,
+	.kd = DEFAULT_KD,
+	.p_bound = DEFAULT_P_BOUND,
+	.i_bound = DEFAULT_I_BOUND,
+	.d_bound = DEFAULT_D_BOUND,
+	.feedback_hz = DEFAULT_FEEDBACK_FREQUENCY_HZ,
+	.control_hz = DEFAULT_CONTROL_FREQUENCY_HZ,
+	.is_open_loop = DEFAULT_OPEN_LOOP_ENABLED
+};
 
 static encoder_motor mobility_motors[MOTOR_COUNT] =
 {
@@ -88,79 +138,63 @@ static encoder_motor mobility_motors[MOTOR_COUNT] =
 	[0] = {
 		.pwml_pin = MOTOR0_PWM_L_PIN,
 		.pwmr_pin = MOTOR0_PWM_R_PIN,
-		.max_pwm_duty = MOTOR_MAX_DUTY,
+		.max_pwm_duty = DEFAULT_MOTOR_MAX_DUTY,
 		.sm = ENCODER0_SM,
 		.pin_a = ENCODER0_PIN_A,
 		.swap_dir = false
 }, [1] = {
 		.pwml_pin = MOTOR1_PWM_L_PIN,
 		.pwmr_pin = MOTOR1_PWM_R_PIN,
-		.max_pwm_duty = MOTOR_MAX_DUTY,
+		.max_pwm_duty = DEFAULT_MOTOR_MAX_DUTY,
 		.sm = ENCODER1_SM,
 		.pin_a = ENCODER1_PIN_A,
 		.swap_dir = false
 }, [2] = {
 		.pwml_pin = MOTOR2_PWM_L_PIN,
 		.pwmr_pin = MOTOR2_PWM_R_PIN,
-		.max_pwm_duty = MOTOR_MAX_DUTY,
+		.max_pwm_duty = DEFAULT_MOTOR_MAX_DUTY,
 		.sm = ENCODER2_SM,
 		.pin_a = ENCODER2_PIN_A,
 		.swap_dir = false
 }, [3] = {
 		.pwml_pin = MOTOR3_PWM_L_PIN,
 		.pwmr_pin = MOTOR3_PWM_R_PIN,
-		.max_pwm_duty = MOTOR_MAX_DUTY,
+		.max_pwm_duty = DEFAULT_MOTOR_MAX_DUTY,
 		.sm = ENCODER3_SM,
 		.pin_a = ENCODER3_PIN_A,
 		.swap_dir = false
 }
 };
 
-void usb_poll_received_data(uint32_t timeout);
-bool usb_cdc_rx_handler(char* buf, int len);
+
+static float velocities_accumulated[MOTOR_COUNT] = {};
 
 void encoder_motor_control_loop(int32_t motor_count) {
-	bool print_loop = false;
-	absolute_time_t start;
-	int total_bytes = 0;
-	if (loop_count % (uint64_t) (motor_control_frequency_hz / motor_control_feedback_hz) == 0)
-	{
-		print_loop = true;
-		start = get_absolute_time();
-	}
+
 	for (int i = 0; i < motor_count; i++) {
 
-		if (!start_motor_control) {
+		if (!device_is_running) {
 			encoder_motor_pwm_duty_set(&(mobility_motors[i]), 0.0f);
 			encoder_motor_update(&(mobility_motors[i]));
-		} else if (closed_loop_enable[i]) {
+		} else if (!open_loop_enabled) {
 			encoder_motor_velocity_pid_control(&(mobility_motors[i]), motor_target_velocities[i], MOTOR_PID_TOLERANCE);
 		} else {
 			encoder_motor_update(&(mobility_motors[i]));
 		}
 
-		if (print_loop) {
-			total_bytes += snprintf(usb_tx_buffer + total_bytes,
-				sizeof(usb_tx_buffer) - total_bytes,
-				"FRAME_START,");
-
-			int num_bytes = snprintf(usb_tx_buffer + total_bytes * sizeof(char), sizeof(usb_tx_buffer) - total_bytes * sizeof(char),
-				"i:%d,Pos:%d,RefVel:%d,Vel:%d,Duty:%d",
-				i,
-				(int) mobility_motors[i].position,
-				(int) motor_target_velocities[i],
-				(int) mobility_motors[i].velocity,
-				(int) mobility_motors[i].prev_pwm_duty);
-			total_bytes += num_bytes;
-		}
+		velocities_accumulated[i] += (float) mobility_motors[i].velocity;
 	}
 
-	if (print_loop) {
-		absolute_time_t end = get_absolute_time();
-		int num_bytes = snprintf(usb_tx_buffer + total_bytes * sizeof(char), sizeof(usb_tx_buffer) - total_bytes * sizeof(char),
-			"Duration:%d\r\n",
-			(int) absolute_time_diff_us(start, end));
-		total_bytes += num_bytes;
+	if (loop_count % (uint64_t) (motor_control_frequency_hz / motor_control_feedback_hz) == 0)
+	{
+		for (int i = 0; i < MOTOR_COUNT; i++) {
+			feedback.positions[i] = (float) mobility_motors[i].position;
+			feedback.pwm_duties[i] = (float) mobility_motors[i].prev_pwm_duty;
+			//feedback.velocities[i] = (float) mobility_motors[i].velocity;
+			feedback.velocities[i] = velocities_accumulated[i] / (uint64_t) (motor_control_frequency_hz / motor_control_feedback_hz);
+			velocities_accumulated[i] = 0.0f;
+		}
+		memcpy(&feedback_to_send, &feedback, sizeof(MobilityFeedbackPacket));
 		print_ready = true;
 	}
 
@@ -171,190 +205,255 @@ bool encoder_motor_control_timer_interrupt(repeating_timer_t* rt) {
 
 	encoder_motor_control_loop(MOTOR_COUNT);
 
+	//rt->delay_us = (int64_t) (-1000000 / motor_control_frequency_hz);
 	return true;
 }
 
-int main(void) {
 
-	stdio_init_all();
-	while (!tud_cdc_connected()) { sleep_ms(100); }
-	printf("TinyUSB Connected!\n");
+bool init_packet_handler(MobilityInitPacket* pkt) {
+	if (!pkt) {
+		return false;
+	}
 
-	pio_add_program(ENCODER_PIO, &quadrature_encoder_substep_program);
+	cancel_repeating_timer(&motor_control_timer);
 
+	for (int i = 0; i < MOTOR_COUNT; i++) {
+		if (pkt->overwrite_pinout == 1) {
+
+			mobility_motors[i].pwml_pin = pkt->lpwm_pins[i];
+			mobility_motors[i].pwmr_pin = pkt->rpwm_pins[i];
+			mobility_motors[i].pin_a = pkt->encoder_a_pins[i];
+
+			init_configuration.lpwm_pins[i] = pkt->lpwm_pins[i];
+			init_configuration.rpwm_pins[i] = pkt->rpwm_pins[i];
+			init_configuration.rpwm_pins[i] = pkt->rpwm_pins[i];
+		}
+		mobility_motors[i].swap_dir = pkt->motor_swap_dirs[i];
+		mobility_motors[i].max_pwm_duty = pkt->max_dutycycle;
+		mobility_motors[i].max_velocity_boundary = pkt->max_velocity;
+
+		init_configuration.motor_swap_dirs[i] = pkt->motor_swap_dirs[i];
+		init_configuration.max_dutycycle = pkt->max_dutycycle;
+		init_configuration.max_velocity = pkt->max_velocity;
+	}
+
+	motor_filter_cutoff_hz = pkt->lowpass_fc;
+	init_configuration.lowpass_fc = pkt->lowpass_fc;
+
+	motor_kp = pkt->kp;
+	motor_ki = pkt->ki;
+	motor_kd = pkt->kd;
+
+	init_configuration.kp = pkt->kp;
+	init_configuration.ki = pkt->ki;
+	init_configuration.kd = pkt->kd;
+
+	motor_p_bound = pkt->p_bound;
+	motor_i_bound = pkt->i_bound;
+	motor_d_bound = pkt->d_bound;
+
+	init_configuration.p_bound = pkt->p_bound;
+	init_configuration.i_bound = pkt->i_bound;
+	init_configuration.d_bound = pkt->d_bound;
+
+	motor_control_feedback_hz = pkt->feedback_hz;
+	motor_control_frequency_hz = pkt->control_hz;
+
+	init_configuration.feedback_hz = pkt->feedback_hz;
+	init_configuration.control_hz = pkt->control_hz;
+
+	open_loop_enabled = pkt->is_open_loop;
+	init_configuration.is_open_loop = pkt->is_open_loop;
 
 	for (int i = 0; i < MOTOR_COUNT; i++) {
 		encoder_motor_pid_init(&mobility_motors[i],
 			ENCODER_PIO,
-			MOTOR_KP, MOTOR_KI, MOTOR_KD,
-			MOTOR_P_BOUND, MOTOR_I_BOUND, MOTOR_D_BOUND,
-			MOTOR_FILTER_CUTOFF_HZ,
+			motor_kp, motor_ki, motor_kd,
+			motor_p_bound, motor_i_bound, motor_d_bound,
+			motor_filter_cutoff_hz,
 			motor_control_frequency_hz);
 	}
 
-	while (!start_motor_control) {
-		printf("Waiting for start Signal... Last msg: %s\n", usb_rx_buffer);
-		usb_poll_received_data(1000);
-	}
-	printf("Starting motors...\n");
-
-	repeating_timer_t stepper_control_timer;
 	add_repeating_timer_us(
 		(int64_t) (-1000000 / motor_control_frequency_hz),
 		encoder_motor_control_timer_interrupt,
 		NULL,
-		&stepper_control_timer
+		&motor_control_timer
 	);
 
 	for (int i = 0; i < MOTOR_COUNT; i++) {
-		encoder_motor_pwm_duty_set(&(mobility_motors[i]), 50.0f);
+		encoder_motor_pwm_duty_set(&(mobility_motors[i]), 0.0f);
 	}
 
-	while (true) {
-		if (print_ready) {
-			// One atomic print at the end
-			printf("%s", usb_tx_buffer);
-			print_ready = false;
-		}
+	device_is_running = true;
+	device_init_mode_enabled = false;
+	send_state_packet_mode = false;
 
-		usb_poll_received_data(0);
-	}
+	return true;
 }
 
-void usb_poll_received_data(uint32_t timeout) {
-	int c = getchar_timeout_us(timeout);
-	if (c != PICO_ERROR_TIMEOUT) {
-		if (c == '\n' || c == '\r') {
-			usb_rx_buffer[rx_index] = '\0';
-			if (rx_index > 0) {
-
-				if (usb_cdc_rx_handler(usb_rx_buffer, rx_index + 1))
-				{
-					printf(usb_rx_buffer);
-				}
-			}
-			rx_index = 0;
-		} else {
-			if (rx_index < (int) (sizeof(usb_rx_buffer) - 1)) {
-				usb_rx_buffer[rx_index++] = (char) c;
-			}
-		}
-	}
-}
-
-
-bool usb_cdc_rx_handler(char* buf, int len) {
-	if (!buf) {
+bool command_packet_handler(MobilityCommandPacket* pkt) {
+	if (!pkt) {
 		return false;
 	}
-
-	int parsed = 0;
-
-	float vel_targets[4] = {0, 0, 0, 0};
-	parsed = sscanf(buf, "TargetVels:%f,%f,%f,%f",
-		&vel_targets[0],
-		&vel_targets[1],
-		&vel_targets[2],
-		&vel_targets[3]);
-	if (parsed == 4) {
-		for (int i = 0; i < 4; i++) {
-			motor_target_velocities[i] = vel_targets[i];
+	switch (pkt->command_id) {
+	case set_velocity:
+		motor_target_velocities[0] = pkt->values[0];
+		motor_target_velocities[1] = pkt->values[1];
+		motor_target_velocities[2] = pkt->values[2];
+		motor_target_velocities[3] = pkt->values[3];
+		break;
+	case set_dutycycle:
+		encoder_motor_pwm_duty_set(&(mobility_motors[0]), pkt->values[0]);
+		encoder_motor_pwm_duty_set(&(mobility_motors[1]), pkt->values[1]);
+		encoder_motor_pwm_duty_set(&(mobility_motors[2]), pkt->values[2]);
+		encoder_motor_pwm_duty_set(&(mobility_motors[3]), pkt->values[3]);
+		break;
+	case set_maximum_dutycycle:
+		init_configuration.max_dutycycle = pkt->values[0];
+		for (int i = 0; i < MOTOR_COUNT; i++) {
+			mobility_motors[i].max_pwm_duty = pkt->values[0];
 		}
-		return true;
-	}
-
-	float duties[4] = {0, 0, 0, 0};
-	parsed = sscanf(buf, "PwmDuties:%f,%f,%f,%f",
-		&duties[0],
-		&duties[1],
-		&duties[2],
-		&duties[3]);
-	if (parsed == 4) {
-		for (int i = 0; i < 4; i++) {
-			encoder_motor_pwm_duty_set(&(mobility_motors[i]), duties[i]);
+		break;
+	case set_lowpass_fc:
+		init_configuration.lowpass_fc = pkt->values[0];
+		for (int i = 0; i < MOTOR_COUNT; i++) {
+			butter2_filter_init(&(mobility_motors[i].filter), pkt->values[0], mobility_motors[i].fs);
 		}
-		return true;
-	}
+		break;
+	case set_pid_params:
+		init_configuration.kp = pkt->values[0];
+		init_configuration.ki = pkt->values[1];
+		init_configuration.kd = pkt->values[2];
 
-	float max_pwm_duty = 0;
-	parsed = sscanf(buf, "MaxPwmDuty:%f", &max_pwm_duty);
-	if (parsed == 1) {
-		for (int i = 0; i < 4; i++) {
-			mobility_motors[i].max_pwm_duty = max_pwm_duty;
+		for (int i = 0; i < MOTOR_COUNT; i++) {
+			mobility_motors[i].pid.kp = pkt->values[0];
+			mobility_motors[i].pid.ki = pkt->values[1];
+			mobility_motors[i].pid.kd = pkt->values[2];
+			mobility_motors[i].pid.i = 0.0f;
 		}
-		return true;
-	}
+		break;
+	case set_pid_bounds:
+		init_configuration.p_bound = pkt->values[0];
+		init_configuration.d_bound = pkt->values[1];
+		init_configuration.i_bound = pkt->values[2];
 
-	float fc = 0;
-	parsed = sscanf(buf, "fc:%f", &fc);
-	if (parsed == 1) {
-		for (int i = 0; i < 4; i++) {
-			butter2_filter_init(&(mobility_motors[i].filter), fc, mobility_motors[i].fs);
+		for (int i = 0; i < MOTOR_COUNT; i++) {
+
+			mobility_motors[i].pid.p_bound = pkt->values[0];
+			mobility_motors[i].pid.i_bound = pkt->values[1];
+			mobility_motors[i].pid.d_bound = pkt->values[2];
 		}
-		return true;
-	}
+		break;
+	case set_ff_params:
+		for (int i = 0; i < MOTOR_COUNT; i++) {
 
-	float kp = 0, ki = 0, kd = 0; 
-	parsed =
-		sscanf(buf, "kp:%f,ki:%f,kd:%f", &kp, &ki, &kd);
-	if (parsed == 3) {
-		for (int i = 0; i < 4; i++) {
-			mobility_motors[i].pid.kp = kp;
-			mobility_motors[i].pid.ki = ki;
-			mobility_motors[i].pid.kd = kd;
-
-			mobility_motors[i].pid.i = 0;
+			mobility_motors[i].ff.kv = pkt->values[0];
+			mobility_motors[i].ff.v_offset = pkt->values[3];
 		}
-		return true;
-	}
-
-	float p_bound = 0, i_bound = 0, d_bound = 0;
-	parsed = sscanf(buf, "pB:%f,iB:%f,dB:%f",
-		&p_bound, &i_bound, &d_bound);
-	if (parsed == 3) {
-		for (int i = 0; i < 4; i++) {
-			mobility_motors[i].pid.p_bound = p_bound;
-			mobility_motors[i].pid.i_bound = i_bound;
-			mobility_motors[i].pid.d_bound = d_bound;
+		break;
+	case set_max_velocity:
+		init_configuration.max_velocity = pkt->values[0];
+		for (int i = 0; i < MOTOR_COUNT; i++) {
+			mobility_motors[i].max_velocity_boundary = pkt->values[0];
 		}
-		return true;
-	}
+		break;
+	case set_feedback_hz:
+		init_configuration.feedback_hz = pkt->values[0];
+		motor_control_feedback_hz = pkt->values[0];
+		break;
+	case set_control_hz:
+		init_configuration.control_hz = pkt->values[0];
+		init_packet_handler(&init_configuration);
+		break;
 
-	float kv = 0, ka = 0, kj = 0, v_off = 0;
-	parsed = sscanf(buf, "kv:%f,ka:%f,kj:%f,voff:%f",
-		&kv, &ka, &kj, &v_off);
-	if (parsed == 4) {
-		for (int i = 0; i < 4; i++) {
-			feedforward_params_init(&(mobility_motors[i].ff), kv, ka, kj, v_off);
-		}
-		return true;
-	}
-	float max_velocity = 0.0f;
-	parsed = sscanf(buf, "MaxVel:%f", &max_velocity);
-	if (parsed == 1) {
-		for (int i = 0; i < 4; i++) {
-			mobility_motors[i].max_velocity_boundary = max_velocity;
-		}
-		return true;
-	}
-
-	float feedback_rate_hz = 0;
-	parsed = sscanf(buf, "FeedbackRate:%f", &feedback_rate_hz);
-	if (parsed == 1) {
-		motor_control_feedback_hz = feedback_rate_hz;
-		return true;
-	}
-
-	int start = 0;
-	parsed = sscanf(buf, "Start:%d", &start);
-	if (parsed == 1) {
-		if (start == 1) {
-			start_motor_control = true;
+	case open_loop_enable:
+		if (pkt->values[0] == 1.0f) {
+			open_loop_enabled = true;
+			init_configuration.is_open_loop = true;
 		} else {
-			start_motor_control = false;
+			open_loop_enabled = false;
+			init_configuration.is_open_loop = false;
 		}
-		return true;
+		break;
+
+	case running_mode_enable:
+		if (pkt->values[0] == 1.0f) {
+			device_is_running = true;
+		} else {
+			device_is_running = false;
+		}
+		break;
+	case init_mode_enable:
+		if (pkt->values[0] == 1.0f) {
+			device_init_mode_enabled = true;
+		} else {
+			device_init_mode_enabled = false;
+		}
+		break;
+	case send_device_state:
+		state_pkt.init_mode_enabled = device_init_mode_enabled;
+		state_pkt.is_running = device_is_running;
+		state_pkt.device_id = MOBILITY_DEVICE_ID;
+		send_state_packet_mode = true;
+
+		if (!usb_cdc_send_state_packet(&state_pkt)) {
+			return false;
+		}
+		break;
+
+	default:
+		return false;
+		break;
+	}
+	return true;
+}
+
+
+int main(void) {
+
+	stdio_init_all();
+	while (!tud_cdc_connected()) { sleep_ms(10); }
+	//printf("TinyUSB Connected!\n");
+
+	pio_add_program(ENCODER_PIO, &quadrature_encoder_substep_program);
+
+
+	while (tud_cdc_connected()) {
+
+		MobilityCommandPacket command_received = {};
+
+		if (device_init_mode_enabled) {
+			state_pkt.init_mode_enabled = device_init_mode_enabled;
+			state_pkt.is_running = device_is_running;
+			state_pkt.device_id = MOBILITY_DEVICE_ID;
+
+			usb_cdc_send_state_packet(&state_pkt);
+
+			MobilityInitPacket init_packet = {};
+			if (usb_cdc_receive_init_packet(&init_packet, (uint32_t) (1000 / init_configuration.feedback_hz))) {
+				init_packet_handler(&init_packet);
+			}
+
+		} else {
+			if (usb_cdc_receive_command_packet(&command_received, (uint32_t) (1000 / init_configuration.feedback_hz))) {
+				command_packet_handler(&command_received);
+			}
+
+
+			if (print_ready) {
+				usb_cdc_send_feedback_packet(&feedback_to_send);
+				print_ready = false;
+			}
+		}
+
+
 	}
 
-	return false;
+	for (int i = 0; i < MOTOR_COUNT; i++) {
+		encoder_motor_pwm_duty_set(&(mobility_motors[i]), 0.0f);
+	}
 }
+
+
+
