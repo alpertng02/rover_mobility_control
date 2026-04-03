@@ -418,8 +418,15 @@ int main(void) {
 
 	pio_add_program(ENCODER_PIO, &quadrature_encoder_substep_program);
 
-
+	absolute_time_t last_command_time = get_absolute_time();
 	while (tud_cdc_connected()) {
+
+		absolute_time_t current_time = get_absolute_time();
+		if (absolute_time_diff_us(last_command_time, current_time) > 500000) {
+			for (int i = 0; i < MOTOR_COUNT; i++) {
+				encoder_motor_pwm_duty_set(&(mobility_motors[i]), 0.0f);
+			}
+		}
 
 		MobilityCommandPacket command_received = {};
 
@@ -437,6 +444,7 @@ int main(void) {
 
 		} else {
 			if (usb_cdc_receive_command_packet(&command_received, (uint32_t) (1000 / init_configuration.feedback_hz))) {
+				last_command_time = current_time;
 				command_packet_handler(&command_received);
 			}
 

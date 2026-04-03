@@ -113,6 +113,10 @@ void encoder_motor_pwm_duty_set(encoder_motor* motor, float duty) {
         duty_mag = motor->max_pwm_duty;
     }
 
+    if (motor->swap_dir) {
+        duty_dir *= -1.0f;
+    }
+
     if (duty_dir > 0.0f)
     {
         pwm_duty_set(motor->pwml_pin, motor->pwml_slice, motor->pwml_wrap, duty_mag);
